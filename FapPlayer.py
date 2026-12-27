@@ -5,6 +5,8 @@ import os
 import json
 import time
 import logging
+import zlib
+import gzip
 from urllib.parse import urljoin, urlparse, quote
 
 app = Flask(__name__)
@@ -38,6 +40,7 @@ class FaphouseClient:
                 "User-Agent": UA,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language": "en-US,en;q=0.5",
+                "Accept-Encoding": "gzip, deflate, br",
                 "DNT": "1",
                 "Connection": "keep-alive",
                 "Upgrade-Insecure-Requests": "1",
@@ -55,6 +58,7 @@ class FaphouseClient:
             return False
         try:
             self.session.get(BASE_URL, timeout=8)
+            before_cookies = set(self.session.cookies.keys())
             payload = {
                 "login": EMAIL,
                 "password": PASSWORD,
@@ -77,6 +81,7 @@ class FaphouseClient:
                     "Content-Type": "application/json",
                     "Origin": BASE_URL,
                     "Referer": f"{BASE_URL}/",
+                    "Accept-Encoding": "gzip, deflate, br",
                 },
                 timeout=10,
             )
@@ -85,31 +90,19 @@ class FaphouseClient:
                     data = r.json()
                 except Exception:
                     data = {}
-
-                if data.get("success") is False:
-                    logger.error(f"Login rejected: {str(data)[:200]}")
-                    return False
-
-                if (
-                    data.get("success") is True
-                    or data.get("data")
-                    or data.get("user")
-                    or self._find_token(data)
-                ):
+                if data.get("success") is True or data.get("data") or data.get("user") or self._find_token(data):
                     self.logged_in = True
                     self.session_created = True
                     logger.info("Login successful")
                     return True
-
-                if len(self.session.cookies) > 0:
+                new_cookies = set(self.session.cookies.keys()) - before_cookies
+                if new_cookies:
                     self.logged_in = True
                     self.session_created = True
-                    logger.info("Login successful (cookies)")
+                    logger.info(f"Login successful (new cookies: {new_cookies})")
                     return True
-
-                logger.error("Login response unrecognised, no cookie set")
+                logger.error(f"Login failed, body: {str(data)[:200]}")
                 return False
-
             logger.error(f"Login HTTP {r.status_code}")
             return False
         except Exception as e:
@@ -132,6 +125,40 @@ class FaphouseClient:
                 if t:
                     return t
         return None
+
+    def _decode_response(self, response):
+        try:
+            enc = (response.headers.get("Content-Encoding") or "").lower()
+            if enc:
+                logger.info(f"Decoding {enc} response")
+                if "gzip" in enc:
+                    try:
+                        return gzip.decompress(response.content).decode("utf-8", errors="ignore")
+                    except Exception:
+                        pass
+                if "deflate" in enc:
+                    try:
+                        return zlib.decompress(response.content).decode("utf-8", errors="ignore")
+                    except Exception:
+                        try:
+                            return zlib.decompress(response.content, -zlib.MAX_WBITS).decode("utf-8", errors="ignore")
+                        except Exception:
+                            pass
+                if "br" in enc:
+                    try:
+                        import brotli
+                        return brotli.decompress(response.content).decode("utf-8", errors="ignore")
+                    except ImportError:
+                        logger.warning("brotli not installed")
+                    except Exception:
+                        pass
+            try:
+                return response.text
+            except Exception:
+                return response.text if response.text else str(response.content)
+        except Exception as e:
+            logger.error(f"Decode error: {e}")
+            return response.text or ""
 
     def _normalize_url(self, u):
         if not u or not isinstance(u, str):
@@ -228,6 +255,7 @@ class FaphouseClient:
             "User-Agent": UA,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.5",
+            "Accept-Encoding": "gzip, deflate, br",
             "Referer": BASE_URL + "/",
             "DNT": "1",
             "Connection": "keep-alive",
@@ -237,8 +265,11 @@ class FaphouseClient:
 
         try:
             r = session.get(video_url, headers=headers, timeout=12)
+            logger.info(f"Video page status: {r.status_code}, enc: {r.headers.get('Content-Encoding')}")
             if r.status_code == 200:
-                m3u8 = self._extract_m3u8_from_html(r.text)
+                html = self._decode_response(r)
+                logger.info(f"HTML len={len(html)}, has_m3u8={'.m3u8' in html}")
+                m3u8 = self._extract_m3u8_from_html(html)
         except Exception as e:
             logger.warning(f"Video page fetch failed: {e}")
 
@@ -270,6 +301,7 @@ class FaphouseClient:
                                 "Accept": "application/json",
                                 "Referer": BASE_URL + "/",
                                 "User-Agent": UA,
+                                "Accept-Encoding": "gzip, deflate, br",
                             },
                             timeout=5,
                         )
@@ -720,6 +752,7 @@ def proxy():
         "Accept": "*/*",
         "Referer": BASE_URL + "/",
         "Origin": BASE_URL,
+        "Accept-Encoding": "gzip, deflate, br",
     }
     rng = request.headers.get("Range")
     if rng:
