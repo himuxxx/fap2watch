@@ -12,8 +12,8 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://faphouse2.com"
-EMAIL = os.environ.get("EMAIL", "").strip()
-PASSWORD = os.environ.get("PASSWORD", "").strip()
+EMAIL = os.environ.get("EMAIL", "")
+PASSWORD = os.environ.get("PASSWORD", "")
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -27,7 +27,7 @@ class FaphouseClient:
     def __init__(self):
         self.session = None
         self.logged_in = False
-        self.token = None
+        self.session_created = False
         self._last_login_attempt = 0
         self._login_retry_interval = 300
 
@@ -54,7 +54,7 @@ class FaphouseClient:
             logger.error("EMAIL or PASSWORD env missing")
             return False
         try:
-            self.session.get(BASE_URL, timeout=6)
+            self.session.get(BASE_URL, timeout=8)
             payload = {
                 "login": EMAIL,
                 "password": PASSWORD,
@@ -78,33 +78,40 @@ class FaphouseClient:
                     "Origin": BASE_URL,
                     "Referer": f"{BASE_URL}/",
                 },
-                timeout=8,
+                timeout=10,
             )
-            if r.status_code != 200:
-                logger.error(f"Login HTTP {r.status_code}: {r.text[:200]}")
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                except Exception:
+                    data = {}
+
+                if data.get("success") is False:
+                    logger.error(f"Login rejected: {str(data)[:200]}")
+                    return False
+
+                if (
+                    data.get("success") is True
+                    or data.get("data")
+                    or data.get("user")
+                    or self._find_token(data)
+                ):
+                    self.logged_in = True
+                    self.session_created = True
+                    logger.info("Login successful")
+                    return True
+
+                if len(self.session.cookies) > 0:
+                    self.logged_in = True
+                    self.session_created = True
+                    logger.info("Login successful (cookies)")
+                    return True
+
+                logger.error("Login response unrecognised, no cookie set")
                 return False
-            try:
-                data = r.json()
-            except Exception:
-                logger.error("Login response not JSON")
-                return False
-            success_flag = data.get("success")
-            if success_flag is False:
-                logger.error(f"Login rejected: {str(data)[:300]}")
-                return False
-            if success_flag is True:
-                ok = True
-            else:
-                ok = bool(data.get("token") or data.get("data") or data.get("user"))
-            if not ok:
-                logger.error(f"Login rejected: {str(data)[:300]}")
-                return False
-            self.token = self._find_token(data)
-            if self.token:
-                self.session.headers["Authorization"] = f"Bearer {self.token}"
-            self.logged_in = True
-            logger.info("Login successful")
-            return True
+
+            logger.error(f"Login HTTP {r.status_code}")
+            return False
         except Exception as e:
             logger.error(f"Login error: {e}")
             return False
@@ -168,19 +175,27 @@ class FaphouseClient:
     def _extract_m3u8_from_html(self, html):
         if not html:
             return None
-        html_clean = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", html)
+        html_clean = html.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
+        html_clean = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", html_clean)
+
         patterns = [
             r'https?://[^\s"\'<>]+?\.m3u8[^\s"\'<>]*',
             r'//[^\s"\'<>]+?\.m3u8[^\s"\'<>]*',
             r'["\']([^"\']+?\.m3u8[^"\']*)["\']',
+            r'src\s*=\s*["\']([^"\']+?\.m3u8[^"\']*)["\']',
+            r'href\s*=\s*["\']([^"\']+?\.m3u8[^"\']*)["\']',
+            r'file\s*[:=]\s*["\']?([^"\'\s]+?\.m3u8[^"\'\s]*)',
+            r'url\s*[:=]\s*["\']?([^"\'\s]+?\.m3u8[^"\'\s]*)',
+            r'source\s*[:=]\s*["\']?([^"\'\s]+?\.m3u8[^"\'\s]*)',
         ]
         for pat in patterns:
             for m in re.findall(pat, html_clean, re.I | re.S):
                 u = m if isinstance(m, str) else m[0]
-                u = u.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&").strip()
+                u = u.strip().split('"')[0].split("'")[0]
                 u = self._normalize_url(u)
                 if u and ".m3u8" in u:
                     return u
+
         for pattern in (
             r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>',
             r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>',
@@ -193,15 +208,6 @@ class FaphouseClient:
                         return u
                 except Exception:
                     pass
-        for m in re.finditer(
-            r'["\'](?:hls|stream|source|file|url|src|playlist|master)["\']\s*:\s*["\']([^"\']+)["\']',
-            html_clean, re.I,
-        ):
-            u = m.group(1).replace("\\/", "/").replace("\\u0026", "&")
-            if ".m3u8" in u:
-                u = self._normalize_url(u)
-                if u:
-                    return u
         return None
 
     def _extract_slug(self, video_url):
@@ -216,6 +222,7 @@ class FaphouseClient:
             ts, u = _M3U8_CACHE[video_url]
             if now - ts < _M3U8_TTL:
                 return u
+
         session = self.ensure_session()
         headers = {
             "User-Agent": UA,
@@ -227,15 +234,17 @@ class FaphouseClient:
             "Upgrade-Insecure-Requests": "1",
         }
         m3u8 = None
+
         try:
-            r = session.get(video_url, headers=headers, timeout=10)
+            r = session.get(video_url, headers=headers, timeout=12)
             if r.status_code == 200:
                 m3u8 = self._extract_m3u8_from_html(r.text)
         except Exception as e:
             logger.warning(f"Video page fetch failed: {e}")
+
         if not m3u8:
             try:
-                r2 = session.get(video_url, headers={**headers, "Accept": "application/json"}, timeout=6)
+                r2 = session.get(video_url, headers={**headers, "Accept": "application/json"}, timeout=8)
                 if r2.status_code == 200:
                     try:
                         data = r2.json()
@@ -244,6 +253,7 @@ class FaphouseClient:
                         pass
             except Exception:
                 pass
+
         if not m3u8:
             slug = self._extract_slug(video_url)
             if slug:
@@ -256,8 +266,12 @@ class FaphouseClient:
                     try:
                         pr = session.get(
                             BASE_URL + ep,
-                            headers={"Accept": "application/json", "Referer": BASE_URL + "/", "User-Agent": UA},
-                            timeout=4,
+                            headers={
+                                "Accept": "application/json",
+                                "Referer": BASE_URL + "/",
+                                "User-Agent": UA,
+                            },
+                            timeout=5,
                         )
                         if pr.status_code == 200:
                             try:
@@ -269,8 +283,10 @@ class FaphouseClient:
                                 pass
                     except Exception:
                         continue
+
         if m3u8:
             _M3U8_CACHE[video_url] = (now, m3u8)
+            logger.info(f"Found m3u8 for {video_url}")
         else:
             logger.warning(f"No m3u8 found for {video_url} (logged_in={self.logged_in})")
         return m3u8
@@ -431,8 +447,10 @@ def get_cards(kind, q=None, page=1):
     hit = _CARD_CACHE.get(key)
     if hit and now - hit[0] < _CARD_TTL:
         return hit[1]
+
     session = client.ensure_session()
     p = max(1, int(page or 1))
+
     if kind == "search":
         qq = quote(q or "")
         api_paths = [
@@ -456,6 +474,7 @@ def get_cards(kind, q=None, page=1):
             f"/videos?page={p}",
             f"/?page={p}",
         ]
+
     for path in api_paths:
         try:
             r = session.get(BASE_URL + path, timeout=8, headers={"Accept": "application/json"})
@@ -473,6 +492,7 @@ def get_cards(kind, q=None, page=1):
                 return items
         except Exception:
             continue
+
     for path in html_paths:
         try:
             r = session.get(BASE_URL + path, timeout=10)
@@ -484,6 +504,7 @@ def get_cards(kind, q=None, page=1):
                 return items
         except Exception:
             continue
+
     return []
 
 
@@ -581,7 +602,7 @@ GRID_BODY = """
   {% if cards|length >= 15 %}<a href="{{ next_link }}">Next →</a>{% endif %}
 </div>
 {% else %}
-<div class="empty">No videos loaded. Check server logs or login env.</div>
+<div class="empty">No videos loaded.</div>
 {% endif %}
 """
 
