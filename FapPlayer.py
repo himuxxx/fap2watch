@@ -1,11 +1,10 @@
-from flask import Flask, jsonify, request, render_template_string, Response, stream_with_context, redirect
+from flask import Flask, request, render_template_string, Response, stream_with_context, redirect
 import requests
 import re
 import os
 import json
 import time
 import logging
-from functools import lru_cache
 from urllib.parse import urljoin, urlparse, quote
 
 app = Flask(__name__)
@@ -13,41 +12,49 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://faphouse2.com"
-EMAIL = os.environ.get("EMAIL", "")
-PASSWORD = os.environ.get("PASSWORD", "")
+EMAIL = os.environ.get("EMAIL", "").strip()
+PASSWORD = os.environ.get("PASSWORD", "").strip()
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+_M3U8_CACHE = {}
+_M3U8_TTL = 300
 
 
 class FaphouseClient:
     def __init__(self):
         self.session = None
         self.logged_in = False
-        self.session_created = False
+        self.token = None
+        self._last_login_attempt = 0
+        self._login_retry_interval = 300
 
     def ensure_session(self):
-        if not self.session or not self.logged_in:
+        if not self.session:
             self.session = requests.Session()
             self.session.headers.update({
                 "User-Agent": UA,
-                "Accept": "text/html,application/xhtml+xml,application/json,*/*;q=0.8",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language": "en-US,en;q=0.5",
                 "DNT": "1",
                 "Connection": "keep-alive",
                 "Upgrade-Insecure-Requests": "1",
             })
-            self.login()
+        if not self.logged_in:
+            now = time.time()
+            if now - self._last_login_attempt > self._login_retry_interval:
+                self._last_login_attempt = now
+                self.login()
         return self.session
 
     def login(self):
         if not EMAIL or not PASSWORD:
-            logger.warning("EMAIL/PASSWORD env missing")
+            logger.error("EMAIL or PASSWORD env missing")
             return False
-        logger.info("Logging in")
         try:
-            self.session.get(BASE_URL, timeout=8)
+            self.session.get(BASE_URL, timeout=6)
             payload = {
                 "login": EMAIL,
                 "password": PASSWORD,
@@ -73,59 +80,142 @@ class FaphouseClient:
                 },
                 timeout=8,
             )
-            if r.status_code == 200:
-                try:
-                    data = r.json()
-                    if data.get("success") or data.get("data"):
-                        self.logged_in = True
-                        self.session_created = True
-                        logger.info("Login successful")
-                        return True
-                except Exception:
-                    pass
-            if len(self.session.cookies) > 0:
-                self.logged_in = True
-                self.session_created = True
-                logger.info("Login successful (cookies)")
-                return True
+            if r.status_code != 200:
+                logger.error(f"Login HTTP {r.status_code}: {r.text[:200]}")
+                return False
+            try:
+                data = r.json()
+            except Exception:
+                logger.error("Login response not JSON")
+                return False
+            success_flag = data.get("success")
+            if success_flag is False:
+                logger.error(f"Login rejected: {str(data)[:300]}")
+                return False
+            if success_flag is True:
+                ok = True
+            else:
+                ok = bool(data.get("token") or data.get("data") or data.get("user"))
+            if not ok:
+                logger.error(f"Login rejected: {str(data)[:300]}")
+                return False
+            self.token = self._find_token(data)
+            if self.token:
+                self.session.headers["Authorization"] = f"Bearer {self.token}"
+            self.logged_in = True
+            logger.info("Login successful")
+            return True
         except Exception as e:
             logger.error(f"Login error: {e}")
-        self.logged_in = False
-        return False
+            return False
 
-    def _extract_m3u8(self, html):
-        if not html:
-            return None
-        html = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", html)
-        patterns = [
-            r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*',
-            r'//[^\s"\'<>]+\.m3u8[^\s"\'<>]*',
-            r'src\s*=\s*["\']([^"\']+\.m3u8[^"\']*)["\']',
-            r'href\s*=\s*["\']([^"\']+\.m3u8[^"\']*)["\']',
-            r'file\s*:\s*["\']([^"\']+\.m3u8[^"\']*)["\']',
-            r'url\s*:\s*["\']([^"\']+\.m3u8[^"\']*)["\']',
-            r'source\s*:\s*["\']([^"\']+\.m3u8[^"\']*)["\']',
-        ]
-        found = []
-        for pattern in patterns:
-            for match in re.findall(pattern, html, re.I | re.S):
-                u = match[0] if isinstance(match, tuple) else match
-                u = u.strip().split('"')[0].split("'")[0]
-                u = u.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
-                if u.startswith("//"):
-                    u = "https:" + u
-                if u.startswith("http") and ".m3u8" in u:
-                    found.append(u)
-        seen = set()
-        for u in found:
-            if u not in seen:
-                seen.add(u)
-                return u
+    def _find_token(self, obj):
+        if isinstance(obj, dict):
+            for k in ("token", "access_token", "accessToken", "jwt", "auth_token", "session_token"):
+                v = obj.get(k)
+                if isinstance(v, str) and len(v) > 10:
+                    return v
+            for v in obj.values():
+                t = self._find_token(v)
+                if t:
+                    return t
+        elif isinstance(obj, list):
+            for v in obj:
+                t = self._find_token(v)
+                if t:
+                    return t
         return None
 
-    @lru_cache(maxsize=100)
+    def _normalize_url(self, u):
+        if not u or not isinstance(u, str):
+            return None
+        u = u.strip()
+        if u.startswith("//"):
+            return "https:" + u
+        if u.startswith("/"):
+            return urljoin(BASE_URL, u)
+        if u.startswith("http"):
+            return u
+        return None
+
+    def _find_m3u8_in_json(self, obj):
+        if isinstance(obj, str):
+            if ".m3u8" in obj:
+                u = obj.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
+                return self._normalize_url(u)
+            return None
+        if isinstance(obj, dict):
+            for key in (
+                "hls", "hlsUrl", "hls_url", "stream", "streamUrl", "stream_url",
+                "source", "src", "file", "url", "playlist", "master",
+                "video_url", "videoUrl",
+            ):
+                if key in obj:
+                    u = self._find_m3u8_in_json(obj[key])
+                    if u:
+                        return u
+            for v in obj.values():
+                u = self._find_m3u8_in_json(v)
+                if u:
+                    return u
+        if isinstance(obj, list):
+            for v in obj:
+                u = self._find_m3u8_in_json(v)
+                if u:
+                    return u
+        return None
+
+    def _extract_m3u8_from_html(self, html):
+        if not html:
+            return None
+        html_clean = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", html)
+        patterns = [
+            r'https?://[^\s"\'<>]+?\.m3u8[^\s"\'<>]*',
+            r'//[^\s"\'<>]+?\.m3u8[^\s"\'<>]*',
+            r'["\']([^"\']+?\.m3u8[^"\']*)["\']',
+        ]
+        for pat in patterns:
+            for m in re.findall(pat, html_clean, re.I | re.S):
+                u = m if isinstance(m, str) else m[0]
+                u = u.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&").strip()
+                u = self._normalize_url(u)
+                if u and ".m3u8" in u:
+                    return u
+        for pattern in (
+            r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>',
+            r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>',
+        ):
+            for m in re.finditer(pattern, html_clean, re.S | re.I):
+                try:
+                    data = json.loads(m.group(1))
+                    u = self._find_m3u8_in_json(data)
+                    if u:
+                        return u
+                except Exception:
+                    pass
+        for m in re.finditer(
+            r'["\'](?:hls|stream|source|file|url|src|playlist|master)["\']\s*:\s*["\']([^"\']+)["\']',
+            html_clean, re.I,
+        ):
+            u = m.group(1).replace("\\/", "/").replace("\\u0026", "&")
+            if ".m3u8" in u:
+                u = self._normalize_url(u)
+                if u:
+                    return u
+        return None
+
+    def _extract_slug(self, video_url):
+        path = urlparse(video_url).path
+        m = re.search(r"/videos/([^/?#]+)", path)
+        return m.group(1) if m else None
+
     def get_m3u8_url(self, video_url):
         video_url = video_url.split("#")[0]
+        now = time.time()
+        if video_url in _M3U8_CACHE:
+            ts, u = _M3U8_CACHE[video_url]
+            if now - ts < _M3U8_TTL:
+                return u
         session = self.ensure_session()
         headers = {
             "User-Agent": UA,
@@ -136,28 +226,59 @@ class FaphouseClient:
             "Connection": "keep-alive",
             "Upgrade-Insecure-Requests": "1",
         }
+        m3u8 = None
         try:
-            r = session.get(video_url, headers=headers, timeout=12)
+            r = session.get(video_url, headers=headers, timeout=10)
             if r.status_code == 200:
-                m3u8 = self._extract_m3u8(r.text)
-                if m3u8:
-                    return m3u8
+                m3u8 = self._extract_m3u8_from_html(r.text)
         except Exception as e:
-            logger.warning(f"Session fetch failed: {e}")
-        try:
-            r = requests.get(video_url, headers=headers, timeout=12)
-            if r.status_code == 200:
-                m3u8 = self._extract_m3u8(r.text)
-                if m3u8:
-                    return m3u8
-        except Exception as e:
-            logger.warning(f"Guest fetch failed: {e}")
-        return None
+            logger.warning(f"Video page fetch failed: {e}")
+        if not m3u8:
+            try:
+                r2 = session.get(video_url, headers={**headers, "Accept": "application/json"}, timeout=6)
+                if r2.status_code == 200:
+                    try:
+                        data = r2.json()
+                        m3u8 = self._find_m3u8_in_json(data)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        if not m3u8:
+            slug = self._extract_slug(video_url)
+            if slug:
+                for ep in (
+                    f"/api/videos/{slug}",
+                    f"/api/video/{slug}",
+                    f"/api/videos/{slug}/stream",
+                    f"/api/videos/{slug}/sources",
+                ):
+                    try:
+                        pr = session.get(
+                            BASE_URL + ep,
+                            headers={"Accept": "application/json", "Referer": BASE_URL + "/", "User-Agent": UA},
+                            timeout=4,
+                        )
+                        if pr.status_code == 200:
+                            try:
+                                data = pr.json()
+                                m3u8 = self._find_m3u8_in_json(data)
+                                if m3u8:
+                                    break
+                            except Exception:
+                                pass
+                    except Exception:
+                        continue
+        if m3u8:
+            _M3U8_CACHE[video_url] = (now, m3u8)
+        else:
+            logger.warning(f"No m3u8 found for {video_url} (logged_in={self.logged_in})")
+        return m3u8
 
 
 client = FaphouseClient()
 
-# ---------------- URL safety + proxy helpers ----------------
+
 def _safe_url(url):
     try:
         p = urlparse(url)
@@ -218,7 +339,6 @@ def _norm_thumb(t):
     return ""
 
 
-# ---------------- JSON / HTML listing extraction ----------------
 def _collect_items(obj, out, depth=0):
     if depth > 10 or len(out) >= 80:
         return
@@ -311,10 +431,8 @@ def get_cards(kind, q=None, page=1):
     hit = _CARD_CACHE.get(key)
     if hit and now - hit[0] < _CARD_TTL:
         return hit[1]
-
     session = client.ensure_session()
     p = max(1, int(page or 1))
-
     if kind == "search":
         qq = quote(q or "")
         api_paths = [
@@ -338,7 +456,6 @@ def get_cards(kind, q=None, page=1):
             f"/videos?page={p}",
             f"/?page={p}",
         ]
-
     for path in api_paths:
         try:
             r = session.get(BASE_URL + path, timeout=8, headers={"Accept": "application/json"})
@@ -356,7 +473,6 @@ def get_cards(kind, q=None, page=1):
                 return items
         except Exception:
             continue
-
     for path in html_paths:
         try:
             r = session.get(BASE_URL + path, timeout=10)
@@ -368,11 +484,9 @@ def get_cards(kind, q=None, page=1):
                 return items
         except Exception:
             continue
-
     return []
 
 
-# ---------------- m3u8 rewrite + proxy ----------------
 _URI_RE = re.compile(r'URI="([^"]+)"')
 
 
@@ -392,7 +506,6 @@ def _rewrite_m3u8(text, base_url):
     return "\n".join(out) + "\n"
 
 
-# ---------------- templates ----------------
 BASE_HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -468,7 +581,7 @@ GRID_BODY = """
   {% if cards|length >= 15 %}<a href="{{ next_link }}">Next →</a>{% endif %}
 </div>
 {% else %}
-<div class="empty">No videos loaded. Login check koro: <a style="color:var(--accent)" href="/api/status">/api/status</a></div>
+<div class="empty">No videos loaded. Check server logs or login env.</div>
 {% endif %}
 """
 
@@ -520,7 +633,6 @@ def render_grid(title, heading, cards, q, page, base):
     return render(title, body, q=q)
 
 
-# ---------------- routes ----------------
 @app.route("/")
 def index():
     page = request.args.get("page", 1, type=int)
@@ -649,58 +761,7 @@ def image_proxy():
     return "", 404
 
 
-@app.route("/api/m3u8")
-def api_m3u8():
-    video_url = request.args.get("url")
-    if not video_url:
-        return jsonify({"error": "Missing 'url' parameter"}), 400
-    video_url = video_url.split("#")[0]
-    try:
-        m3u8 = client.get_m3u8_url(video_url)
-        if m3u8:
-            return jsonify({"success": True, "m3u8_url": m3u8, "video_url": video_url})
-        return jsonify({"success": False, "error": "No M3U8 URL found"}), 404
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
-
-
-@app.route("/api/status")
-def status():
-    return jsonify({
-        "status": "online",
-        "logged_in": client.logged_in,
-        "session_created": client.session_created,
-        "cache_info": client.get_m3u8_url.cache_info()._asdict(),
-    })
-
-
-@app.route("/api/debug")
-def debug():
-    session = client.ensure_session()
-    results = []
-    for path in [
-        "/api/videos?page=1", "/api/videos/new?page=1",
-        "/api/videos?sort=new&page=1", "/videos?page=1",
-    ]:
-        try:
-            r = session.get(BASE_URL + path, timeout=8)
-            cnt = 0
-            if r.status_code == 200:
-                try:
-                    items = []
-                    _collect_items(r.json(), items)
-                    cnt = len(_dedupe(items))
-                except Exception:
-                    cnt = len(_dedupe(_items_from_html(r.text)))
-            results.append({"path": path, "status": r.status_code, "cards": cnt})
-        except Exception as e:
-            results.append({"path": path, "status": 0, "error": str(e)})
-    return jsonify({"logged_in": client.logged_in, "probes": results})
-
-
-@app.route("/health")
-def health():
-    return jsonify({"ok": True, "logged_in": client.logged_in})
-
-
 application = app
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")), debug=False)
