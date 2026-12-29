@@ -22,8 +22,8 @@ UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
-_M3U8_CACHE = {}
-_M3U8_TTL = 300
+_STREAM_CACHE = {}
+_STREAM_TTL = 300
 
 
 class FaphouseClient:
@@ -59,7 +59,6 @@ class FaphouseClient:
             return False
         try:
             self.session.get(BASE_URL, timeout=8)
-            before_cookies = set(self.session.cookies.keys())
             payload = {
                 "login": EMAIL,
                 "password": PASSWORD,
@@ -86,29 +85,31 @@ class FaphouseClient:
                 },
                 timeout=10,
             )
-            if r.status_code == 200:
-                try:
-                    data = r.json()
-                except Exception:
-                    data = {}
-                ok = (
-                    data.get("success") is True
-                    or data.get("data")
-                    or data.get("user")
-                    or self._find_token(data)
-                )
-                if not ok:
-                    ok = bool(set(self.session.cookies.keys()) - before_cookies)
-                if ok:
-                    self.logged_in = True
-                    self.session_created = True
-                    logger.info("Login successful")
-                    self._set_age_cookies()
-                    return True
-                logger.error(f"Login failed, body: {str(data)[:200]}")
+            if r.status_code != 200:
+                logger.error(f"Login HTTP {r.status_code}")
                 return False
-            logger.error(f"Login HTTP {r.status_code}")
-            return False
+            try:
+                data = r.json()
+            except Exception:
+                logger.error("Login response not JSON")
+                return False
+
+            logger.info(f"Login response keys: {list(data.keys())[:10]}")
+            ok = (
+                data.get("success") is True
+                or bool(data.get("data"))
+                or bool(data.get("user"))
+                or bool(self._find_token(data))
+            )
+            if not ok:
+                logger.error(f"Login rejected: {str(data)[:300]}")
+                return False
+
+            self.logged_in = True
+            self.session_created = True
+            self._set_age_cookies()
+            logger.info("Login verified")
+            return True
         except Exception as e:
             logger.error(f"Login error: {e}")
             return False
@@ -188,17 +189,28 @@ class FaphouseClient:
             return u
         return None
 
+    def _looks_stream(self, u):
+        if not u or not isinstance(u, str):
+            return False
+        ul = u.lower()
+        if not (ul.startswith("http") or ul.startswith("//") or ul.startswith("/")):
+            return False
+        return any(x in ul for x in (
+            ".m3u8", ".mpd", ".mp4", "manifest", "playlist",
+            "stream", "videourl", "video_url",
+        ))
+
     def _find_m3u8_in_json(self, obj):
         if isinstance(obj, str):
-            if ".m3u8" in obj:
-                u = obj.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
-                return self._normalize_url(u)
+            s = obj.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
+            if self._looks_stream(s):
+                return self._normalize_url(s)
             return None
         if isinstance(obj, dict):
             for key in (
                 "hls", "hlsUrl", "hls_url", "stream", "streamUrl", "stream_url",
                 "source", "src", "file", "url", "playlist", "master",
-                "video_url", "videoUrl",
+                "video_url", "videoUrl", "mp4", "dash", "manifest",
             ):
                 if key in obj:
                     u = self._find_m3u8_in_json(obj[key])
@@ -215,7 +227,7 @@ class FaphouseClient:
                     return u
         return None
 
-    def _extract_m3u8_from_html(self, html):
+    def _extract_stream_from_html(self, html):
         if not html:
             return None
         html_clean = html.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
@@ -251,6 +263,19 @@ class FaphouseClient:
                         return u
                 except Exception:
                     pass
+
+        for pat in (
+            r'https?://[^\s"\'<>]+?\.mpd[^\s"\'<>]*',
+            r'//[^\s"\'<>]+?\.mpd[^\s"\'<>]*',
+            r'https?://[^\s"\'<>]+?\.mp4[^\s"\'<>]*',
+            r'//[^\s"\'<>]+?\.mp4[^\s"\'<>]*',
+        ):
+            for m in re.findall(pat, html_clean, re.I | re.S):
+                u = m if isinstance(m, str) else m[0]
+                u = u.strip().split('"')[0].split("'")[0]
+                u = self._normalize_url(u)
+                if u:
+                    return u
         return None
 
     def _extract_slug(self, video_url):
@@ -258,12 +283,12 @@ class FaphouseClient:
         m = re.search(r"/videos/([^/?#]+)", path)
         return m.group(1) if m else None
 
-    def get_m3u8_url(self, video_url):
+    def get_stream_url(self, video_url):
         video_url = video_url.split("#")[0]
         now = time.time()
-        if video_url in _M3U8_CACHE:
-            ts, u = _M3U8_CACHE[video_url]
-            if now - ts < _M3U8_TTL:
+        if video_url in _STREAM_CACHE:
+            ts, u = _STREAM_CACHE[video_url]
+            if now - ts < _STREAM_TTL:
                 return u
 
         session = self.ensure_session()
@@ -277,31 +302,38 @@ class FaphouseClient:
             "Connection": "keep-alive",
             "Upgrade-Insecure-Requests": "1",
         }
-        m3u8 = None
+        stream = None
 
         try:
             r = session.get(video_url, headers=headers, timeout=12)
             logger.info(f"Video page status: {r.status_code}, enc: {r.headers.get('Content-Encoding')}")
             if r.status_code == 200:
                 html = self._decode_response(r)
-                logger.info(f"HTML len={len(html)}, has_m3u8={'.m3u8' in html}")
-                m3u8 = self._extract_m3u8_from_html(html)
+                logger.info(
+                    f"HTML len={len(html)}, "
+                    f"m3u8={'.m3u8' in html}, "
+                    f"mp4={'.mp4' in html}, "
+                    f"mpd={'.mpd' in html}, "
+                    f"next={'__NEXT_DATA__' in html}, "
+                    f"ld={'ld+json' in html}"
+                )
+                stream = self._extract_stream_from_html(html)
         except Exception as e:
             logger.warning(f"Video page fetch failed: {e}")
 
-        if not m3u8:
+        if not stream:
             try:
                 r2 = session.get(video_url, headers={**headers, "Accept": "application/json"}, timeout=8)
                 if r2.status_code == 200:
                     try:
                         data = r2.json()
-                        m3u8 = self._find_m3u8_in_json(data)
+                        stream = self._find_m3u8_in_json(data)
                     except Exception:
                         pass
             except Exception:
                 pass
 
-        if not m3u8:
+        if not stream:
             slug = self._extract_slug(video_url)
             if slug:
                 vid = slug.split("-")[-1]
@@ -310,8 +342,11 @@ class FaphouseClient:
                     f"/api/video/{slug}",
                     f"/api/videos/{vid}",
                     f"/api/video/{vid}",
+                    f"/api/v1/videos/{slug}",
+                    f"/api/v1/video/{slug}",
                     f"/api/videos/{slug}/stream",
                     f"/api/videos/{slug}/sources",
+                    f"/api/videos/{slug}/player",
                 ):
                     try:
                         pr = session.get(
@@ -327,20 +362,20 @@ class FaphouseClient:
                         if pr.status_code == 200:
                             try:
                                 data = pr.json()
-                                m3u8 = self._find_m3u8_in_json(data)
-                                if m3u8:
+                                stream = self._find_m3u8_in_json(data)
+                                if stream:
                                     break
                             except Exception:
                                 pass
                     except Exception:
                         continue
 
-        if m3u8:
-            _M3U8_CACHE[video_url] = (now, m3u8)
-            logger.info(f"Found m3u8 for {video_url}")
+        if stream:
+            _STREAM_CACHE[video_url] = (now, stream)
+            logger.info(f"Found stream for {video_url}")
         else:
-            logger.warning(f"No m3u8 found for {video_url} (logged_in={self.logged_in})")
-        return m3u8
+            logger.warning(f"No stream found for {video_url} (logged_in={self.logged_in})")
+        return stream
 
 
 client = FaphouseClient()
@@ -927,7 +962,7 @@ PLAYER_BODY = """
 <script>
 const src = {{ proxy_src|tojson }};
 const video = document.getElementById("v");
-function startHls(){
+if (src.toLowerCase().includes(".m3u8")) {
   if (window.Hls && Hls.isSupported()) {
     const hls = new Hls({ maxBufferLength: 30, enableWorker: true });
     hls.loadSource(src);
@@ -943,8 +978,10 @@ function startHls(){
     video.src = src;
     video.play().catch(() => {});
   }
+} else {
+  video.src = src;
+  video.play().catch(() => {});
 }
-startHls();
 </script>
 """
 
@@ -1030,13 +1067,13 @@ def video():
         return render("Error", render_template_string(ERROR_BODY, message="No URL")), 400
     video_url = video_url.split("#")[0]
     try:
-        m3u8 = client.get_m3u8_url(video_url)
-        if not m3u8:
+        stream = client.get_stream_url(video_url)
+        if not stream:
             return render("Error", render_template_string(
                 ERROR_BODY, message="Could not find stream for this video")), 404
         body = render_template_string(
             PLAYER_BODY,
-            proxy_src=_proxy_url(m3u8),
+            proxy_src=_proxy_url(stream),
             video_url=video_url,
             title_text=_slug_to_title(video_url),
         )
