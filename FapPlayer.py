@@ -4,6 +4,7 @@ import re
 import os
 import json
 import time
+import random
 import logging
 import zlib
 import gzip
@@ -559,111 +560,394 @@ def _rewrite_m3u8(text, base_url):
     return "\n".join(out) + "\n"
 
 
+# ---------------------------------------------------------------- templates
 BASE_HTML = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#08080c">
 <title>{{ title }}</title>
 <style>
-:root{--bg:#0b0b0f;--card:#15151c;--fg:#ececf1;--muted:#9a9aa8;--accent:#f5b50a}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);
-font:15px/1.4 system-ui,Segoe UI,Roboto,sans-serif}
-header{display:flex;gap:16px;align-items:center;padding:14px 22px;
-border-bottom:1px solid #22222c;position:sticky;top:0;
-background:rgba(11,11,15,.92);backdrop-filter:blur(8px);z-index:9}
-header .logo{color:var(--accent);font-weight:800;font-size:22px;text-decoration:none;letter-spacing:.5px}
-form.search{display:flex;flex:1;gap:8px;max-width:640px}
-form.search input{flex:1;background:#191922;border:1px solid #2a2a36;
-color:var(--fg);padding:10px 14px;border-radius:8px;outline:none}
-form.search input:focus{border-color:var(--accent)}
-form.search button{background:var(--accent);color:#111;border:0;
-padding:10px 18px;border-radius:8px;font-weight:700;cursor:pointer}
-main{padding:22px;max-width:1400px;margin:0 auto}
-h1{font-size:20px;font-weight:700;margin:0 0 18px}
-.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
-.card{background:var(--card);border-radius:10px;overflow:hidden;
-text-decoration:none;color:inherit;display:block;transition:transform .12s,box-shadow .12s}
-.card:hover{transform:translateY(-3px);box-shadow:0 6px 22px rgba(0,0,0,.5)}
-.card .thumb{width:100%;aspect-ratio:16/9;background:#222;display:block;object-fit:cover}
-.card .ph{width:100%;aspect-ratio:16/9;background:#1c1c26;display:flex;
-align-items:center;justify-content:center;color:#555;font-size:12px}
-.card .t{padding:10px 12px;font-size:13px;font-weight:600;line-height:1.3;
-display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.pager{display:flex;gap:12px;justify-content:center;margin:30px 0}
-.pager a{color:var(--accent);text-decoration:none;padding:9px 16px;
-border:1px solid #2a2a36;border-radius:8px;font-weight:600}
-.pager a:hover{border-color:var(--accent)}
-.empty{color:var(--muted);padding:60px 0;text-align:center}
+:root{
+  --bg:#08080c; --bg-elev:#12121a; --card:#15151e; --border:#23232f;
+  --fg:#f2f2f7; --muted:#8e8e9e;
+  --accent:#f5b50a; --accent-2:#ff8a00;
+  --radius:14px;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0}
+body{
+  background:
+    radial-gradient(900px 480px at 10% -10%, rgba(245,181,10,.10), transparent 60%),
+    radial-gradient(700px 420px at 100% 0%, rgba(255,138,0,.07), transparent 55%),
+    var(--bg);
+  color:var(--fg);
+  font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;
+  min-height:100vh;
+  overscroll-behavior-y:none;
+  padding-bottom:calc(66px + env(safe-area-inset-bottom));
+}
+a{color:inherit}
+img{display:block;max-width:100%}
+
+/* header */
+.top{
+  position:sticky;top:0;z-index:30;
+  background:rgba(8,8,12,.82);
+  backdrop-filter:blur(14px) saturate(140%);
+  -webkit-backdrop-filter:blur(14px) saturate(140%);
+  border-bottom:1px solid var(--border);
+}
+.top-inner{
+  max-width:1440px;margin:0 auto;
+  padding:10px 14px;
+  display:flex;align-items:center;gap:10px;
+}
+.logo{
+  display:flex;align-items:center;gap:8px;
+  font-weight:800;font-size:20px;letter-spacing:.4px;
+  text-decoration:none;flex-shrink:0;
+  background:linear-gradient(90deg,var(--accent),var(--accent-2));
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+}
+.logo .dot{
+  width:10px;height:10px;border-radius:50%;
+  background:var(--accent);
+  box-shadow:0 0 12px var(--accent);
+  flex-shrink:0;
+}
+form.search{
+  flex:1;display:flex;align-items:center;gap:0;min-width:0;
+  background:var(--bg-elev);
+  border:1px solid var(--border);
+  border-radius:999px;
+  padding:3px;
+  transition:border-color .15s,box-shadow .15s;
+}
+form.search:focus-within{
+  border-color:rgba(245,181,10,.55);
+  box-shadow:0 0 0 3px rgba(245,181,10,.12);
+}
+form.search input{
+  flex:1;min-width:0;
+  background:transparent;border:0;outline:none;
+  color:var(--fg);font-size:14px;
+  padding:9px 14px;
+}
+form.search input::placeholder{color:#6d6d7e}
+form.search button{
+  flex-shrink:0;
+  display:grid;place-items:center;
+  width:38px;height:38px;
+  border:0;border-radius:999px;cursor:pointer;
+  background:linear-gradient(135deg,var(--accent),var(--accent-2));
+  color:#111;
+  transition:filter .15s,transform .1s;
+}
+form.search button:active{transform:scale(.95)}
+form.search button:hover{filter:brightness(1.08)}
+
+/* layout */
+.wrap{max-width:1440px;margin:0 auto;padding:16px 14px 24px}
+.section-head{
+  display:flex;align-items:baseline;justify-content:space-between;
+  gap:12px;margin:4px 0 14px;
+}
+.section-head h1{font-size:19px;font-weight:800;margin:0;letter-spacing:.2px}
+.section-head .count{color:var(--muted);font-size:12.5px}
+
+/* grid */
+.grid{
+  display:grid;gap:12px;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+}
+@media (min-width:560px){ .grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:14px} }
+@media (min-width:860px){ .grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:16px} }
+@media (min-width:1200px){ .grid{grid-template-columns:repeat(5,minmax(0,1fr))} }
+
+.card{
+  position:relative;display:block;
+  background:var(--card);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  overflow:hidden;
+  text-decoration:none;
+  transition:transform .16s ease, box-shadow .16s ease, border-color .16s ease;
+  will-change:transform;
+}
+.card:hover{
+  transform:translateY(-3px);
+  border-color:rgba(245,181,10,.35);
+  box-shadow:0 10px 26px rgba(0,0,0,.55);
+}
+.card:active{transform:scale(.98)}
+.thumb-wrap{
+  position:relative;
+  aspect-ratio:16/10;
+  background:#1a1a24;
+  overflow:hidden;
+}
+.thumb{
+  width:100%;height:100%;object-fit:cover;
+  transition:transform .35s ease, filter .2s ease;
+}
+.card:hover .thumb{transform:scale(1.05);filter:brightness(1.08)}
+.thumb-wrap::after{
+  content:"";
+  position:absolute;inset:0;
+  background:linear-gradient(to top, rgba(0,0,0,.55) 0%, rgba(0,0,0,0) 45%);
+  pointer-events:none;
+}
+.play-badge{
+  position:absolute;right:8px;bottom:8px;z-index:2;
+  width:30px;height:30px;border-radius:50%;
+  display:grid;place-items:center;
+  background:rgba(8,8,12,.72);
+  border:1px solid rgba(255,255,255,.18);
+  backdrop-filter:blur(4px);
+  color:var(--accent);
+  transition:background .15s,transform .15s;
+}
+.card:hover .play-badge{background:var(--accent);color:#111;transform:scale(1.08)}
+.card .t{
+  padding:9px 10px 10px;
+  font-size:12.5px;font-weight:600;line-height:1.32;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
+  overflow:hidden;min-height:2.64em;
+}
+@media (min-width:860px){
+  .card .t{font-size:13.5px;padding:10px 12px 12px}
+}
+.ph{
+  width:100%;height:100%;display:grid;place-items:center;
+  color:#55556a;font-size:11.5px;letter-spacing:.3px;
+  background:repeating-linear-gradient(45deg,#181822,#181822 8px,#1d1d29 8px,#1d1d29 16px);
+}
+
+/* pager */
+.pager{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin:26px 0 8px}
+.pager a{
+  display:inline-flex;align-items:center;gap:6px;
+  min-height:44px;padding:0 20px;
+  border:1px solid var(--border);border-radius:999px;
+  background:var(--bg-elev);
+  color:var(--fg);text-decoration:none;
+  font-size:14px;font-weight:600;
+  transition:border-color .15s,background .15s,transform .1s;
+}
+.pager a:hover{border-color:var(--accent);background:#1a1a25}
+.pager a:active{transform:scale(.96)}
+.pager a.primary{
+  background:linear-gradient(135deg,var(--accent),var(--accent-2));
+  color:#111;border-color:transparent;
+}
+
+/* empty / error */
+.empty{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  text-align:center;padding:64px 16px;color:var(--muted);gap:10px;
+}
+.empty .icon{
+  width:64px;height:64px;border-radius:50%;
+  display:grid;place-items:center;
+  background:var(--bg-elev);border:1px solid var(--border);
+  color:var(--accent);margin-bottom:6px;
+}
+.empty h2{color:var(--fg);font-size:18px;margin:0;font-weight:700}
+.empty p{margin:0;font-size:13.5px;max-width:340px}
+.empty .btn{
+  margin-top:10px;display:inline-flex;align-items:center;gap:6px;
+  padding:11px 22px;border-radius:999px;
+  background:linear-gradient(135deg,var(--accent),var(--accent-2));
+  color:#111;font-weight:700;font-size:14px;text-decoration:none;
+}
+
+/* player */
 .player{max-width:1100px;margin:0 auto}
-.player video{width:100%;background:#000;border-radius:10px;display:block}
-.meta{color:var(--muted);font-size:13px;margin-top:10px;word-break:break-all}
-.back{color:var(--accent);text-decoration:none;font-size:14px;display:inline-block;margin-bottom:14px}
+.back{
+  display:inline-flex;align-items:center;gap:6px;
+  color:var(--accent);text-decoration:none;font-size:14px;font-weight:600;
+  padding:8px 0;margin-bottom:8px;
+}
+.back:hover{text-decoration:underline}
+.video-shell{
+  position:relative;
+  width:100%;aspect-ratio:16/9;
+  background:#000;border-radius:16px;overflow:hidden;
+  border:1px solid var(--border);
+  box-shadow:0 18px 48px rgba(0,0,0,.6);
+}
+.video-shell video{width:100%;height:100%;display:block;background:#000}
+.video-info{
+  margin-top:14px;
+  background:var(--card);border:1px solid var(--border);
+  border-radius:var(--radius);
+  padding:14px 16px;
+  display:flex;flex-direction:column;gap:8px;
+}
+.video-info .title{font-size:15px;font-weight:700;line-height:1.35;word-break:break-word}
+.video-info .meta{color:var(--muted);font-size:12px;word-break:break-all}
+.video-info .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:2px}
+.chip{
+  display:inline-flex;align-items:center;gap:5px;
+  padding:6px 12px;border-radius:999px;
+  background:var(--bg-elev);border:1px solid var(--border);
+  color:var(--muted);font-size:12px;text-decoration:none;
+}
+.chip:hover{border-color:var(--accent);color:var(--fg)}
+
+/* bottom nav (mobile only) */
+.bottom-nav{
+  display:none;
+  position:fixed;left:0;right:0;bottom:0;z-index:40;
+  background:rgba(10,10,15,.9);
+  backdrop-filter:blur(14px);
+  -webkit-backdrop-filter:blur(14px);
+  border-top:1px solid var(--border);
+  padding:6px 8px calc(6px + env(safe-area-inset-bottom));
+}
+.bottom-nav .inner{display:flex;justify-content:space-around;align-items:center}
+.bottom-nav a{
+  display:flex;flex-direction:column;align-items:center;gap:3px;
+  padding:6px 14px;border-radius:12px;
+  color:var(--muted);text-decoration:none;
+  font-size:10.5px;font-weight:600;letter-spacing:.2px;
+  min-width:64px;
+}
+.bottom-nav a svg{width:20px;height:20px}
+.bottom-nav a.active{color:var(--accent)}
+.bottom-nav a:active{background:rgba(245,181,10,.08)}
+@media (max-width:767px){
+  .bottom-nav{display:block}
+  .wrap{padding-bottom:20px}
+}
+@media (min-width:768px){
+  body{padding-bottom:0}
+}
 </style>
 </head>
 <body>
-<header>
-  <a class="logo" href="/">FapWatch</a>
-  <form class="search" action="/search" method="get">
-    <input name="q" placeholder="Search videos..." value="{{ q or '' }}">
-    <button type="submit">Search</button>
-  </form>
+<header class="top">
+  <div class="top-inner">
+    <a class="logo" href="/"><span class="dot"></span>FapWatch</a>
+    <form class="search" action="/search" method="get" role="search">
+      <input name="q" type="search" inputmode="search" autocomplete="off"
+             placeholder="Search videos…" value="{{ q or '' }}" aria-label="Search videos">
+      <button type="submit" aria-label="Search">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+      </button>
+    </form>
+  </div>
 </header>
-<main>{{ body|safe }}</main>
+<main class="wrap">{{ body|safe }}</main>
+<nav class="bottom-nav" aria-label="Bottom navigation">
+  <div class="inner">
+    <a href="/" class="{% if request.path == '/' or request.path == '/search' %}active{% endif %}">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V21h5v-6h4v6h5V9.5"/></svg>
+      Home
+    </a>
+    <a href="/random">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="8.5" cy="8.5" r="1.3" fill="currentColor" stroke="none"/><circle cx="15.5" cy="15.5" r="1.3" fill="currentColor" stroke="none"/><circle cx="15.5" cy="8.5" r="1.3" fill="currentColor" stroke="none"/><circle cx="8.5" cy="15.5" r="1.3" fill="currentColor" stroke="none"/></svg>
+      Random
+    </a>
+    <a href="#top" onclick="window.scrollTo({top:0,behavior:'smooth'});return false;">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+      Top
+    </a>
+  </div>
+</nav>
 </body>
 </html>"""
 
 GRID_BODY = """
-<h1>{{ heading }}</h1>
+<div class="section-head">
+  <h1>{{ heading }}</h1>
+  {% if cards %}<span class="count">{{ cards|length }} videos</span>{% endif %}
+</div>
 {% if cards %}
 <div class="grid">
 {% for c in cards %}
   <a class="card" href="/video?url={{ c.url|urlencode }}">
-    {% if c.thumb %}
-      <img class="thumb" loading="lazy" src="{{ c.thumb_proxy }}" alt="">
-    {% else %}
-      <div class="ph">no preview</div>
-    {% endif %}
+    <div class="thumb-wrap">
+      {% if c.thumb %}
+        <img class="thumb" loading="lazy" decoding="async" src="{{ c.thumb_proxy }}" alt="">
+      {% else %}
+        <div class="ph">no preview</div>
+      {% endif %}
+      <span class="play-badge">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+      </span>
+    </div>
     <div class="t">{{ c.title }}</div>
   </a>
 {% endfor %}
 </div>
 <div class="pager">
   {% if page > 1 %}<a href="{{ prev_link }}">← Previous</a>{% endif %}
-  {% if cards|length >= 15 %}<a href="{{ next_link }}">Next →</a>{% endif %}
+  {% if cards|length >= 15 %}<a class="primary" href="{{ next_link }}">Next →</a>{% endif %}
 </div>
 {% else %}
-<div class="empty">No videos loaded.</div>
+<div class="empty">
+  <div class="icon">
+    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M10 9l5 3-5 3z" fill="currentColor" stroke="none"/></svg>
+  </div>
+  <h2>No videos loaded</h2>
+  <p>Login check koro ba abar try koro — server log e login status dekha jabe.</p>
+  <a class="btn" href="/">Refresh</a>
+</div>
 {% endif %}
 """
 
 PLAYER_BODY = """
 <div class="player">
   <a class="back" href="javascript:history.back()">← Back</a>
-  <video id="v" controls playsinline autoplay></video>
-  <div class="meta">{{ video_url }}</div>
+  <div class="video-shell">
+    <video id="v" controls playsinline autoplay preload="metadata"></video>
+  </div>
+  <div class="video-info">
+    <div class="title">{{ title_text }}</div>
+    <div class="meta">{{ video_url }}</div>
+    <div class="row">
+      <a class="chip" href="/">Home</a>
+      <a class="chip" href="/random">Random</a>
+      <a class="chip" href="{{ video_url }}" target="_blank" rel="noopener">Original page ↗</a>
+    </div>
+  </div>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
 <script>
 const src = {{ proxy_src|tojson }};
 const video = document.getElementById("v");
-if (window.Hls && Hls.isSupported()) {
-  const hls = new Hls({ maxBufferLength: 30 });
-  hls.loadSource(src);
-  hls.attachMedia(video);
-  hls.on(Hls.Events.MANIFEST_PARSED, () => { video.play().catch(() => {}); });
-} else {
-  video.src = src;
-  video.play().catch(() => {});
+function startHls(){
+  if (window.Hls && Hls.isSupported()) {
+    const hls = new Hls({ maxBufferLength: 30, enableWorker: true });
+    hls.loadSource(src);
+    hls.attachMedia(video);
+    hls.on(Hls.Events.MANIFEST_PARSED, () => { video.play().catch(() => {}); });
+    hls.on(Hls.Events.ERROR, (_, data) => {
+      if (data && data.fatal) {
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
+        else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
+      }
+    });
+  } else {
+    video.src = src;
+    video.play().catch(() => {});
+  }
 }
+startHls();
 </script>
 """
 
 ERROR_BODY = """
 <div class="empty">
-  <h2 style="color:#ececf1">{{ message }}</h2>
-  <p><a class="back" href="/">← Home</a></p>
+  <div class="icon">
+    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r="1" fill="currentColor" stroke="none"/></svg>
+  </div>
+  <h2>{{ message }}</h2>
+  <p>Stream পাওয়া যায়নি। অন্য ভিডিও ট্রাই করো বা আবার লোড করো।</p>
+  <a class="btn" href="/">← Home</a>
 </div>
 """
 
@@ -686,6 +970,14 @@ def render_grid(title, heading, cards, q, page, base):
     return render(title, body, q=q)
 
 
+def _slug_to_title(video_url):
+    slug = client._extract_slug(video_url) or ""
+    slug = re.sub(r"-[A-Za-z0-9]{5,8}$", "", slug)
+    slug = slug.replace("-", " ").strip()
+    return slug.title() if slug else "Now playing"
+
+
+# ---------------------------------------------------------------- routes
 @app.route("/")
 def index():
     page = request.args.get("page", 1, type=int)
@@ -712,6 +1004,18 @@ def search():
     return render_grid(f"Search: {q}", f"Results for “{q}”", cards, q, page, base)
 
 
+@app.route("/random")
+def random_video():
+    try:
+        cards = get_cards("home", page=1)
+    except Exception:
+        cards = []
+    if not cards:
+        return redirect("/")
+    c = random.choice(cards)
+    return redirect("/video?url=" + quote(c["url"], safe=""))
+
+
 @app.route("/video")
 def video():
     video_url = (request.args.get("url") or "").strip()
@@ -727,6 +1031,7 @@ def video():
             PLAYER_BODY,
             proxy_src=_proxy_url(m3u8),
             video_url=video_url,
+            title_text=_slug_to_title(video_url),
         )
         return render("FapWatch — Player", body)
     except Exception as e:
