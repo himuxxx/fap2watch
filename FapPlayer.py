@@ -91,16 +91,19 @@ class FaphouseClient:
                     data = r.json()
                 except Exception:
                     data = {}
-                if data.get("success") is True or data.get("data") or data.get("user") or self._find_token(data):
+                ok = (
+                    data.get("success") is True
+                    or data.get("data")
+                    or data.get("user")
+                    or self._find_token(data)
+                )
+                if not ok:
+                    ok = bool(set(self.session.cookies.keys()) - before_cookies)
+                if ok:
                     self.logged_in = True
                     self.session_created = True
                     logger.info("Login successful")
-                    return True
-                new_cookies = set(self.session.cookies.keys()) - before_cookies
-                if new_cookies:
-                    self.logged_in = True
-                    self.session_created = True
-                    logger.info(f"Login successful (new cookies: {new_cookies})")
+                    self._set_age_cookies()
                     return True
                 logger.error(f"Login failed, body: {str(data)[:200]}")
                 return False
@@ -109,6 +112,18 @@ class FaphouseClient:
         except Exception as e:
             logger.error(f"Login error: {e}")
             return False
+
+    def _set_age_cookies(self):
+        for cname in (
+            "age_verified", "adult", "nsfw",
+            "confirmed-adult", "age_confirmed",
+            "age_gate", "adult_confirmed",
+        ):
+            try:
+                self.session.cookies.set(cname, "1", domain=".faphouse2.com", path="/")
+            except Exception:
+                pass
+        logger.info("Age-verification cookies set")
 
     def _find_token(self, obj):
         if isinstance(obj, dict):
@@ -289,9 +304,12 @@ class FaphouseClient:
         if not m3u8:
             slug = self._extract_slug(video_url)
             if slug:
+                vid = slug.split("-")[-1]
                 for ep in (
                     f"/api/videos/{slug}",
                     f"/api/video/{slug}",
+                    f"/api/videos/{vid}",
+                    f"/api/video/{vid}",
                     f"/api/videos/{slug}/stream",
                     f"/api/videos/{slug}/sources",
                 ):
@@ -388,6 +406,10 @@ def _norm_thumb(t):
     return ""
 
 
+def _is_locked_title(title):
+    return bool(title) and "locked due to age restriction" in str(title).lower()
+
+
 def _collect_items(obj, out, depth=0):
     if depth > 10 or len(out) >= 80:
         return
@@ -403,7 +425,7 @@ def _collect_items(obj, out, depth=0):
         )
         if isinstance(url, dict):
             url = url.get("href") or url.get("url")
-        if title and (url or slug or vid):
+        if title and not _is_locked_title(title) and (url or slug or vid):
             vurl = None
             if isinstance(url, str) and "/videos/" in url:
                 vurl = _norm_url(url)
@@ -445,6 +467,8 @@ def _items_from_html(html):
         img = re.search(r'<img[^>]+(?:data-src|data-lazy-src|src)="([^"]+)"', inner, re.I)
         t = re.search(r'title="([^"]+)"', tag, re.I)
         title = t.group(1) if t else re.sub(r"<[^>]+>", " ", inner).strip()
+        if _is_locked_title(title):
+            continue
         vurl = _norm_url(href)
         if not vurl:
             continue
@@ -560,7 +584,6 @@ def _rewrite_m3u8(text, base_url):
     return "\n".join(out) + "\n"
 
 
-# ---------------------------------------------------------------- templates
 BASE_HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -590,8 +613,6 @@ body{
 }
 a{color:inherit}
 img{display:block;max-width:100%}
-
-/* header */
 .top{
   position:sticky;top:0;z-index:30;
   background:rgba(8,8,12,.82);
@@ -647,8 +668,6 @@ form.search button{
 }
 form.search button:active{transform:scale(.95)}
 form.search button:hover{filter:brightness(1.08)}
-
-/* layout */
 .wrap{max-width:1440px;margin:0 auto;padding:16px 14px 24px}
 .section-head{
   display:flex;align-items:baseline;justify-content:space-between;
@@ -656,8 +675,6 @@ form.search button:hover{filter:brightness(1.08)}
 }
 .section-head h1{font-size:19px;font-weight:800;margin:0;letter-spacing:.2px}
 .section-head .count{color:var(--muted);font-size:12.5px}
-
-/* grid */
 .grid{
   display:grid;gap:12px;
   grid-template-columns:repeat(2,minmax(0,1fr));
@@ -665,7 +682,6 @@ form.search button:hover{filter:brightness(1.08)}
 @media (min-width:560px){ .grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:14px} }
 @media (min-width:860px){ .grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:16px} }
 @media (min-width:1200px){ .grid{grid-template-columns:repeat(5,minmax(0,1fr))} }
-
 .card{
   position:relative;display:block;
   background:var(--card);
@@ -724,8 +740,6 @@ form.search button:hover{filter:brightness(1.08)}
   color:#55556a;font-size:11.5px;letter-spacing:.3px;
   background:repeating-linear-gradient(45deg,#181822,#181822 8px,#1d1d29 8px,#1d1d29 16px);
 }
-
-/* pager */
 .pager{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin:26px 0 8px}
 .pager a{
   display:inline-flex;align-items:center;gap:6px;
@@ -742,8 +756,6 @@ form.search button:hover{filter:brightness(1.08)}
   background:linear-gradient(135deg,var(--accent),var(--accent-2));
   color:#111;border-color:transparent;
 }
-
-/* empty / error */
 .empty{
   display:flex;flex-direction:column;align-items:center;justify-content:center;
   text-align:center;padding:64px 16px;color:var(--muted);gap:10px;
@@ -762,8 +774,6 @@ form.search button:hover{filter:brightness(1.08)}
   background:linear-gradient(135deg,var(--accent),var(--accent-2));
   color:#111;font-weight:700;font-size:14px;text-decoration:none;
 }
-
-/* player */
 .player{max-width:1100px;margin:0 auto}
 .back{
   display:inline-flex;align-items:center;gap:6px;
@@ -796,8 +806,6 @@ form.search button:hover{filter:brightness(1.08)}
   color:var(--muted);font-size:12px;text-decoration:none;
 }
 .chip:hover{border-color:var(--accent);color:var(--fg)}
-
-/* bottom nav (mobile only) */
 .bottom-nav{
   display:none;
   position:fixed;left:0;right:0;bottom:0;z-index:40;
@@ -977,7 +985,6 @@ def _slug_to_title(video_url):
     return slug.title() if slug else "Now playing"
 
 
-# ---------------------------------------------------------------- routes
 @app.route("/")
 def index():
     page = request.args.get("page", 1, type=int)
