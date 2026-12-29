@@ -18,17 +18,95 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://faphouse2.com"
 EMAIL = os.environ.get("EMAIL", "")
 PASSWORD = os.environ.get("PASSWORD", "")
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
-# রেডিমেড রিজলভার API — লগইন করা সেশন দিয়ে আসল HLS m3u8 দেয়
 ULTRA_API = "https://ultra-api-008f.onrender.com/api/faphouse"
 
-# ওয়ার্ম ইনস্ট্যান্সে কুকি ধরে রাখার ফাইল (Vercel /tmp)
-_COOKIE_FILE = "/tmp/fh_cookies.json"
-_LOGIN_LOCK = threading.Lock()
+# ---------------- shared session store (Upstash Redis REST) ----------------
+REDIS_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+REDIS_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+COOKIE_KEY = "faphouse:cookie_record:v1"
+LOCK_KEY = "faphouse:login_lock:v1"
+LOCK_TTL = 45
+LOCAL_COOKIE_FILE = "/tmp/fh_cookie_record.json"
+_LOCAL_LOCK = threading.Lock()
+
+
+def _redis_cmd(cmd):
+    if not REDIS_URL or not REDIS_TOKEN:
+        return None
+    try:
+        r = requests.post(
+            REDIS_URL,
+            json=cmd,
+            headers={
+                "Authorization": f"Bearer {REDIS_TOKEN}",
+                "Content-Type": "application/json",
+            },
+            timeout=5,
+        )
+        if r.status_code == 200:
+            return r.json()
+        logger.warning(f"Redis HTTP {r.status_code}: {r.text[:120]}")
+    except Exception as e:
+        logger.warning(f"Redis error: {e}")
+    return None
+
+
+def _cookie_get():
+    if REDIS_URL and REDIS_TOKEN:
+        res = _redis_cmd(["GET", COOKIE_KEY])
+        if res and res.get("result"):
+            return res["result"]
+        return None
+    try:
+        with open(LOCAL_COOKIE_FILE) as f:
+            return f.read()
+    except Exception:
+        return None
+
+
+def _cookie_set(val):
+    if REDIS_URL and REDIS_TOKEN:
+        _redis_cmd(["SET", COOKIE_KEY, val])
+        return
+    try:
+        with open(LOCAL_COOKIE_FILE, "w") as f:
+            f.write(val)
+    except Exception:
+        pass
+
+
+def _cookie_del():
+    if REDIS_URL and REDIS_TOKEN:
+        _redis_cmd(["DEL", COOKIE_KEY])
+        return
+    try:
+        os.remove(LOCAL_COOKIE_FILE)
+    except Exception:
+        pass
+
+
+def _acquire_lock():
+    if REDIS_URL and REDIS_TOKEN:
+        res = _redis_cmd(["SET", LOCK_KEY, str(time.time()), "NX", "EX", LOCK_TTL])
+        return bool(res and res.get("result") == "OK")
+    return _LOCAL_LOCK.acquire(blocking=False)
+
+
+def _release_lock():
+    if REDIS_URL and REDIS_TOKEN:
+        _redis_cmd(["DEL", LOCK_KEY])
+        return
+    try:
+        _LOCAL_LOCK.release()
+    except Exception:
+        pass
+
 
 _STREAM_CACHE = {}
 _STREAM_TTL = 300
@@ -38,38 +116,80 @@ class FaphouseClient:
     def __init__(self):
         self.session = None
         self.logged_in = False
-        self.session_created = False
-        self._last_login_attempt = 0
-        self._login_retry_interval = 300
+        self._cookie_ts = 0.0
 
-    # ---------------- session / cookies ----------------
+    # ---------------- cookie record ----------------
     def _save_cookies(self):
         try:
-            data = self.session.cookies.get_dict()
-            if data:
-                with open(_COOKIE_FILE, "w") as f:
-                    json.dump(data, f)
-                logger.info(f"Cookies saved ({len(data)})")
+            jar = []
+            for c in self.session.cookies:
+                jar.append({
+                    "name": c.name,
+                    "value": c.value,
+                    "domain": c.domain,
+                    "path": c.path,
+                })
+            ts = time.time()
+            rec = json.dumps({"ts": ts, "cookies": jar})
+            _cookie_set(rec)
+            self._cookie_ts = ts
+            logger.info(f"Cookies saved to shared store ({len(jar)})")
         except Exception as e:
             logger.warning(f"Cookie save failed: {e}")
 
-    def _load_cookies(self):
+    def _load_cookies(self, force=False, max_age=None):
+        rec = _cookie_get()
+        if not rec:
+            return False
         try:
-            with open(_COOKIE_FILE) as f:
-                data = json.load(f)
-            if data:
-                for k, v in data.items():
-                    self.session.cookies.set(k, v, domain=".faphouse2.com", path="/")
-                self.logged_in = True
-                self.session_created = True
-                logger.info(f"Reused saved cookies ({len(data)})")
-                return True
-        except FileNotFoundError:
-            pass
-        except Exception as e:
-            logger.warning(f"Cookie load failed: {e}")
+            data = json.loads(rec)
+        except Exception:
+            return False
+        jar = data.get("cookies") or []
+        ts = float(data.get("ts") or 0)
+        if not jar:
+            return False
+        if max_age and (time.time() - ts) > max_age:
+            logger.info("Stored cookies too old, ignoring")
+            return False
+        if not force and ts <= self._cookie_ts:
+            return False
+        for c in jar:
+            name = c.get("name")
+            val = c.get("value")
+            if not name or val is None:
+                continue
+            try:
+                self.session.cookies.set(
+                    name, val,
+                    domain=c.get("domain") or ".faphouse2.com",
+                    path=c.get("path") or "/",
+                )
+            except Exception:
+                pass
+        self._cookie_ts = ts
+        self.logged_in = True
+        logger.info(f"Loaded shared cookies (ts={int(ts)})")
+        return True
+
+    def _refresh_if_newer(self):
+        rec = _cookie_get()
+        if not rec:
+            return False
+        try:
+            data = json.loads(rec)
+            ts = float(data.get("ts") or 0)
+        except Exception:
+            return False
+        if ts > self._cookie_ts:
+            try:
+                self.session.cookies.clear()
+            except Exception:
+                pass
+            return self._load_cookies(force=True)
         return False
 
+    # ---------------- session / login ----------------
     def ensure_session(self):
         if not self.session:
             self.session = requests.Session()
@@ -82,25 +202,32 @@ class FaphouseClient:
                 "Connection": "keep-alive",
                 "Upgrade-Insecure-Requests": "1",
             })
-            self._load_cookies()
         if not self.logged_in:
-            now = time.time()
-            if now - self._last_login_attempt > self._login_retry_interval:
-                self._last_login_attempt = now
-                with _LOGIN_LOCK:
-                    self.login()
+            if not self._load_cookies(max_age=7 * 24 * 3600):
+                self._login_shared()
         return self.session
 
-    def relogin(self):
-        with _LOGIN_LOCK:
+    def _login_shared(self):
+        if _acquire_lock():
             try:
-                if self.session:
-                    self.session.cookies.clear()
-            except Exception:
-                pass
-            self.logged_in = False
-            self.session_created = False
-            return self.login()
+                if self._load_cookies(force=True, max_age=7 * 24 * 3600):
+                    return True
+                ok = self.login()
+                if ok:
+                    self._save_cookies()
+                return ok
+            finally:
+                _release_lock()
+        else:
+            logger.info("Another instance is logging in, waiting for cookies...")
+            for _ in range(40):
+                time.sleep(0.5)
+                if self._load_cookies(force=True, max_age=7 * 24 * 3600):
+                    return True
+            ok = self.login()
+            if ok:
+                self._save_cookies()
+            return ok
 
     def login(self):
         if not EMAIL or not PASSWORD:
@@ -155,9 +282,11 @@ class FaphouseClient:
                 return False
 
             self.logged_in = True
-            self.session_created = True
             self._set_age_cookies()
-            self._save_cookies()
+            try:
+                self.session.get(BASE_URL, timeout=8)
+            except Exception:
+                pass
             logger.info("Login verified")
             return True
         except Exception as e:
@@ -174,7 +303,6 @@ class FaphouseClient:
                 self.session.cookies.set(cname, "1", domain=".faphouse2.com", path="/")
             except Exception:
                 pass
-        logger.info("Age-verification cookies set")
 
     def _find_token(self, obj):
         if isinstance(obj, dict):
@@ -253,9 +381,7 @@ class FaphouseClient:
         ))
 
     def _is_trailer(self, u):
-        if not u:
-            return False
-        return "trailer" in u.lower()
+        return bool(u) and "trailer" in u.lower()
 
     def _find_m3u8_in_json(self, obj):
         if isinstance(obj, str):
@@ -290,7 +416,6 @@ class FaphouseClient:
         html_clean = html.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
         html_clean = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", html_clean)
 
-        # ১) আগে শুধু .m3u8 — ফুল HLS
         patterns = [
             r'https?://[^\s"\'<>]+?\.m3u8[^\s"\'<>]*',
             r'//[^\s"\'<>]+?\.m3u8[^\s"\'<>]*',
@@ -309,7 +434,6 @@ class FaphouseClient:
                 if u and ".m3u8" in u:
                     return u
 
-        # ২) JSON স্ক্রিপ্ট ব্লক
         for pattern in (
             r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>',
             r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>',
@@ -323,7 +447,6 @@ class FaphouseClient:
                 except Exception:
                     pass
 
-        # ৩) .mp4 / .mpd — তবে ট্রেইলার হলে বাদ
         for pat in (
             r'https?://[^\s"\'<>]+?\.mpd[^\s"\'<>]*',
             r'//[^\s"\'<>]+?\.mpd[^\s"\'<>]*',
@@ -339,12 +462,10 @@ class FaphouseClient:
         return None
 
     def _fetch_from_ultra_api(self, video_url):
-        """রেডিমেড রিজলভার API — লগইন সেশন দিয়ে আসল HLS m3u8 দেয়।"""
         try:
-            params = {"url": video_url}
             r = requests.get(
                 ULTRA_API,
-                params=params,
+                params={"url": video_url},
                 headers={"User-Agent": UA, "Accept": "application/json"},
                 timeout=25,
             )
@@ -360,8 +481,7 @@ class FaphouseClient:
             if m3u8 and not self._is_trailer(m3u8):
                 logger.info("Ultra API returned m3u8_link")
                 return m3u8
-            quals = d.get("available_qualities") or []
-            for q in quals:
+            for q in (d.get("available_qualities") or []):
                 u = q.get("url")
                 if u and not self._is_trailer(u):
                     logger.info("Ultra API returned quality URL")
@@ -412,11 +532,9 @@ class FaphouseClient:
         except Exception as e:
             logger.warning(f"Video page fetch failed: {e}")
 
-        # গেস্ট ভিউ / মৃত সেশন ধরা পড়লে একবার রিলগইন করে আবার চেষ্টা
-        if not stream:
-            logger.info("No stream in first fetch — relogin and retry")
-            self.relogin()
-            session = self.session
+        # অন্য ইনস্ট্যান্স নতুন কুকি সেভ করে থাকলে সেটা নিয়ে আবার চেষ্টা
+        if not stream and self._refresh_if_newer():
+            logger.info("Newer shared cookies found — retrying video page")
             try:
                 r = session.get(video_url, headers=headers, timeout=12)
                 if r.status_code == 200:
@@ -431,11 +549,9 @@ class FaphouseClient:
             except Exception as e:
                 logger.warning(f"Retry fetch failed: {e}")
 
-        # HTML-এ না পেলে ultra API
         if not stream:
             stream = self._fetch_from_ultra_api(video_url)
 
-        # শেষ চেষ্টা: পেজের JSON API
         if not stream:
             slug = self._extract_slug(video_url)
             if slug:
@@ -720,7 +836,7 @@ def _rewrite_m3u8(text, base_url):
     return "\n".join(out) + "\n"
 
 
-# ---------------- templates ----------------
+# ---------------- templates (একই আগের মতো) ----------------
 BASE_HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -750,226 +866,95 @@ body{
 }
 a{color:inherit}
 img{display:block;max-width:100%}
-.top{
-  position:sticky;top:0;z-index:30;
-  background:rgba(8,8,12,.82);
-  backdrop-filter:blur(14px) saturate(140%);
-  -webkit-backdrop-filter:blur(14px) saturate(140%);
-  border-bottom:1px solid var(--border);
-}
-.top-inner{
-  max-width:1440px;margin:0 auto;
-  padding:10px 14px;
-  display:flex;align-items:center;gap:10px;
-}
-.logo{
-  display:flex;align-items:center;gap:8px;
-  font-weight:800;font-size:20px;letter-spacing:.4px;
-  text-decoration:none;flex-shrink:0;
-  background:linear-gradient(90deg,var(--accent),var(--accent-2));
-  -webkit-background-clip:text;background-clip:text;color:transparent;
-}
-.logo .dot{
-  width:10px;height:10px;border-radius:50%;
-  background:var(--accent);
-  box-shadow:0 0 12px var(--accent);
-  flex-shrink:0;
-}
-form.search{
-  flex:1;display:flex;align-items:center;gap:0;min-width:0;
-  background:var(--bg-elev);
-  border:1px solid var(--border);
-  border-radius:999px;
-  padding:3px;
-  transition:border-color .15s,box-shadow .15s;
-}
-form.search:focus-within{
-  border-color:rgba(245,181,10,.55);
-  box-shadow:0 0 0 3px rgba(245,181,10,.12);
-}
-form.search input{
-  flex:1;min-width:0;
-  background:transparent;border:0;outline:none;
-  color:var(--fg);font-size:14px;
-  padding:9px 14px;
-}
+.top{position:sticky;top:0;z-index:30;background:rgba(8,8,12,.82);
+  backdrop-filter:blur(14px) saturate(140%);-webkit-backdrop-filter:blur(14px) saturate(140%);
+  border-bottom:1px solid var(--border);}
+.top-inner{max-width:1440px;margin:0 auto;padding:10px 14px;display:flex;align-items:center;gap:10px;}
+.logo{display:flex;align-items:center;gap:8px;font-weight:800;font-size:20px;letter-spacing:.4px;
+  text-decoration:none;flex-shrink:0;background:linear-gradient(90deg,var(--accent),var(--accent-2));
+  -webkit-background-clip:text;background-clip:text;color:transparent;}
+.logo .dot{width:10px;height:10px;border-radius:50%;background:var(--accent);
+  box-shadow:0 0 12px var(--accent);flex-shrink:0;}
+form.search{flex:1;display:flex;align-items:center;gap:0;min-width:0;background:var(--bg-elev);
+  border:1px solid var(--border);border-radius:999px;padding:3px;transition:border-color .15s,box-shadow .15s;}
+form.search:focus-within{border-color:rgba(245,181,10,.55);box-shadow:0 0 0 3px rgba(245,181,10,.12);}
+form.search input{flex:1;min-width:0;background:transparent;border:0;outline:none;color:var(--fg);
+  font-size:14px;padding:9px 14px;}
 form.search input::placeholder{color:#6d6d7e}
-form.search button{
-  flex-shrink:0;
-  display:grid;place-items:center;
-  width:38px;height:38px;
-  border:0;border-radius:999px;cursor:pointer;
-  background:linear-gradient(135deg,var(--accent),var(--accent-2));
-  color:#111;
-  transition:filter .15s,transform .1s;
-}
+form.search button{flex-shrink:0;display:grid;place-items:center;width:38px;height:38px;border:0;
+  border-radius:999px;cursor:pointer;background:linear-gradient(135deg,var(--accent),var(--accent-2));
+  color:#111;transition:filter .15s,transform .1s;}
 form.search button:active{transform:scale(.95)}
 form.search button:hover{filter:brightness(1.08)}
 .wrap{max-width:1440px;margin:0 auto;padding:16px 14px 24px}
-.section-head{
-  display:flex;align-items:baseline;justify-content:space-between;
-  gap:12px;margin:4px 0 14px;
-}
+.section-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:4px 0 14px;}
 .section-head h1{font-size:19px;font-weight:800;margin:0;letter-spacing:.2px}
 .section-head .count{color:var(--muted);font-size:12.5px}
-.grid{
-  display:grid;gap:12px;
-  grid-template-columns:repeat(2,minmax(0,1fr));
-}
-@media (min-width:560px){ .grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:14px} }
-@media (min-width:860px){ .grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:16px} }
-@media (min-width:1200px){ .grid{grid-template-columns:repeat(5,minmax(0,1fr))} }
-.card{
-  position:relative;display:block;
-  background:var(--card);
-  border:1px solid var(--border);
-  border-radius:var(--radius);
-  overflow:hidden;
-  text-decoration:none;
-  transition:transform .16s ease, box-shadow .16s ease, border-color .16s ease;
-  will-change:transform;
-}
-.card:hover{
-  transform:translateY(-3px);
-  border-color:rgba(245,181,10,.35);
-  box-shadow:0 10px 26px rgba(0,0,0,.55);
-}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(2,minmax(0,1fr));}
+@media (min-width:560px){.grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}}
+@media (min-width:860px){.grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}}
+@media (min-width:1200px){.grid{grid-template-columns:repeat(5,minmax(0,1fr))}}
+.card{position:relative;display:block;background:var(--card);border:1px solid var(--border);
+  border-radius:var(--radius);overflow:hidden;text-decoration:none;
+  transition:transform .16s ease,box-shadow .16s ease,border-color .16s ease;will-change:transform;}
+.card:hover{transform:translateY(-3px);border-color:rgba(245,181,10,.35);box-shadow:0 10px 26px rgba(0,0,0,.55);}
 .card:active{transform:scale(.98)}
-.thumb-wrap{
-  position:relative;
-  aspect-ratio:16/10;
-  background:#1a1a24;
-  overflow:hidden;
-}
-.thumb{
-  width:100%;height:100%;object-fit:cover;
-  transition:transform .35s ease, filter .2s ease;
-}
+.thumb-wrap{position:relative;aspect-ratio:16/10;background:#1a1a24;overflow:hidden;}
+.thumb{width:100%;height:100%;object-fit:cover;transition:transform .35s ease,filter .2s ease;}
 .card:hover .thumb{transform:scale(1.05);filter:brightness(1.08)}
-.thumb-wrap::after{
-  content:"";
-  position:absolute;inset:0;
-  background:linear-gradient(to top, rgba(0,0,0,.55) 0%, rgba(0,0,0,0) 45%);
-  pointer-events:none;
-}
-.play-badge{
-  position:absolute;right:8px;bottom:8px;z-index:2;
-  width:30px;height:30px;border-radius:50%;
-  display:grid;place-items:center;
-  background:rgba(8,8,12,.72);
-  border:1px solid rgba(255,255,255,.18);
-  backdrop-filter:blur(4px);
-  color:var(--accent);
-  transition:background .15s,transform .15s;
-}
+.thumb-wrap::after{content:"";position:absolute;inset:0;
+  background:linear-gradient(to top,rgba(0,0,0,.55) 0%,rgba(0,0,0,0) 45%);pointer-events:none;}
+.play-badge{position:absolute;right:8px;bottom:8px;z-index:2;width:30px;height:30px;border-radius:50%;
+  display:grid;place-items:center;background:rgba(8,8,12,.72);border:1px solid rgba(255,255,255,.18);
+  backdrop-filter:blur(4px);color:var(--accent);transition:background .15s,transform .15s;}
 .card:hover .play-badge{background:var(--accent);color:#111;transform:scale(1.08)}
-.card .t{
-  padding:9px 10px 10px;
-  font-size:12.5px;font-weight:600;line-height:1.32;
-  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
-  overflow:hidden;min-height:2.64em;
-}
-@media (min-width:860px){
-  .card .t{font-size:13.5px;padding:10px 12px 12px}
-}
-.ph{
-  width:100%;height:100%;display:grid;place-items:center;
-  color:#55556a;font-size:11.5px;letter-spacing:.3px;
-  background:repeating-linear-gradient(45deg,#181822,#181822 8px,#1d1d29 8px,#1d1d29 16px);
-}
+.card .t{padding:9px 10px 10px;font-size:12.5px;font-weight:600;line-height:1.32;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:2.64em;}
+@media (min-width:860px){.card .t{font-size:13.5px;padding:10px 12px 12px}}
+.ph{width:100%;height:100%;display:grid;place-items:center;color:#55556a;font-size:11.5px;letter-spacing:.3px;
+  background:repeating-linear-gradient(45deg,#181822,#181822 8px,#1d1d29 8px,#1d1d29 16px);}
 .pager{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin:26px 0 8px}
-.pager a{
-  display:inline-flex;align-items:center;gap:6px;
-  min-height:44px;padding:0 20px;
-  border:1px solid var(--border);border-radius:999px;
-  background:var(--bg-elev);
-  color:var(--fg);text-decoration:none;
-  font-size:14px;font-weight:600;
-  transition:border-color .15s,background .15s,transform .1s;
-}
+.pager a{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 20px;
+  border:1px solid var(--border);border-radius:999px;background:var(--bg-elev);color:var(--fg);
+  text-decoration:none;font-size:14px;font-weight:600;transition:border-color .15s,background .15s,transform .1s;}
 .pager a:hover{border-color:var(--accent);background:#1a1a25}
 .pager a:active{transform:scale(.96)}
-.pager a.primary{
-  background:linear-gradient(135deg,var(--accent),var(--accent-2));
-  color:#111;border-color:transparent;
-}
-.empty{
-  display:flex;flex-direction:column;align-items:center;justify-content:center;
-  text-align:center;padding:64px 16px;color:var(--muted);gap:10px;
-}
-.empty .icon{
-  width:64px;height:64px;border-radius:50%;
-  display:grid;place-items:center;
-  background:var(--bg-elev);border:1px solid var(--border);
-  color:var(--accent);margin-bottom:6px;
-}
+.pager a.primary{background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#111;border-color:transparent;}
+.empty{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;
+  padding:64px 16px;color:var(--muted);gap:10px;}
+.empty .icon{width:64px;height:64px;border-radius:50%;display:grid;place-items:center;
+  background:var(--bg-elev);border:1px solid var(--border);color:var(--accent);margin-bottom:6px;}
 .empty h2{color:var(--fg);font-size:18px;margin:0;font-weight:700}
 .empty p{margin:0;font-size:13.5px;max-width:340px}
-.empty .btn{
-  margin-top:10px;display:inline-flex;align-items:center;gap:6px;
-  padding:11px 22px;border-radius:999px;
-  background:linear-gradient(135deg,var(--accent),var(--accent-2));
-  color:#111;font-weight:700;font-size:14px;text-decoration:none;
-}
+.empty .btn{margin-top:10px;display:inline-flex;align-items:center;gap:6px;padding:11px 22px;
+  border-radius:999px;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#111;
+  font-weight:700;font-size:14px;text-decoration:none;}
 .player{max-width:1100px;margin:0 auto}
-.back{
-  display:inline-flex;align-items:center;gap:6px;
-  color:var(--accent);text-decoration:none;font-size:14px;font-weight:600;
-  padding:8px 0;margin-bottom:8px;
-}
+.back{display:inline-flex;align-items:center;gap:6px;color:var(--accent);text-decoration:none;
+  font-size:14px;font-weight:600;padding:8px 0;margin-bottom:8px;}
 .back:hover{text-decoration:underline}
-.video-shell{
-  position:relative;
-  width:100%;aspect-ratio:16/9;
-  background:#000;border-radius:16px;overflow:hidden;
-  border:1px solid var(--border);
-  box-shadow:0 18px 48px rgba(0,0,0,.6);
-}
+.video-shell{position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:16px;
+  overflow:hidden;border:1px solid var(--border);box-shadow:0 18px 48px rgba(0,0,0,.6);}
 .video-shell video{width:100%;height:100%;display:block;background:#000}
-.video-info{
-  margin-top:14px;
-  background:var(--card);border:1px solid var(--border);
-  border-radius:var(--radius);
-  padding:14px 16px;
-  display:flex;flex-direction:column;gap:8px;
-}
+.video-info{margin-top:14px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
+  padding:14px 16px;display:flex;flex-direction:column;gap:8px;}
 .video-info .title{font-size:15px;font-weight:700;line-height:1.35;word-break:break-word}
 .video-info .meta{color:var(--muted);font-size:12px;word-break:break-all}
 .video-info .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:2px}
-.chip{
-  display:inline-flex;align-items:center;gap:5px;
-  padding:6px 12px;border-radius:999px;
-  background:var(--bg-elev);border:1px solid var(--border);
-  color:var(--muted);font-size:12px;text-decoration:none;
-}
+.chip{display:inline-flex;align-items:center;gap:5px;padding:6px 12px;border-radius:999px;
+  background:var(--bg-elev);border:1px solid var(--border);color:var(--muted);font-size:12px;text-decoration:none;}
 .chip:hover{border-color:var(--accent);color:var(--fg)}
-.bottom-nav{
-  display:none;
-  position:fixed;left:0;right:0;bottom:0;z-index:40;
-  background:rgba(10,10,15,.9);
-  backdrop-filter:blur(14px);
-  -webkit-backdrop-filter:blur(14px);
-  border-top:1px solid var(--border);
-  padding:6px 8px calc(6px + env(safe-area-inset-bottom));
-}
+.bottom-nav{display:none;position:fixed;left:0;right:0;bottom:0;z-index:40;background:rgba(10,10,15,.9);
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-top:1px solid var(--border);
+  padding:6px 8px calc(6px + env(safe-area-inset-bottom));}
 .bottom-nav .inner{display:flex;justify-content:space-around;align-items:center}
-.bottom-nav a{
-  display:flex;flex-direction:column;align-items:center;gap:3px;
-  padding:6px 14px;border-radius:12px;
-  color:var(--muted);text-decoration:none;
-  font-size:10.5px;font-weight:600;letter-spacing:.2px;
-  min-width:64px;
-}
+.bottom-nav a{display:flex;flex-direction:column;align-items:center;gap:3px;padding:6px 14px;border-radius:12px;
+  color:var(--muted);text-decoration:none;font-size:10.5px;font-weight:600;letter-spacing:.2px;min-width:64px;}
 .bottom-nav a svg{width:20px;height:20px}
 .bottom-nav a.active{color:var(--accent)}
 .bottom-nav a:active{background:rgba(245,181,10,.08)}
-@media (max-width:767px){
-  .bottom-nav{display:block}
-  .wrap{padding-bottom:20px}
-}
-@media (min-width:768px){
-  body{padding-bottom:0}
-}
+@media (max-width:767px){.bottom-nav{display:block}.wrap{padding-bottom:20px}}
+@media (min-width:768px){body{padding-bottom:0}}
 </style>
 </head>
 <body>
@@ -1265,6 +1250,17 @@ def image_proxy():
     except Exception:
         pass
     return "", 404
+
+
+@app.route("/reset")
+def reset_session():
+    if ADMIN_KEY and request.args.get("key") != ADMIN_KEY:
+        return "forbidden", 403
+    _cookie_del()
+    client.logged_in = False
+    client.session = None
+    client._cookie_ts = 0.0
+    return "session reset — next request will login once"
 
 
 application = app
