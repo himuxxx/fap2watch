@@ -8,7 +8,7 @@ import random
 import logging
 import zlib
 import gzip
-from urllib.parse import urljoin, urlparse, quote
+from urllib.parse import urljoin, urlparse, quote, urlencode
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -21,6 +21,9 @@ UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+# রেডিমেড রিজলভার API — লগইন করা সেশন দিয়ে আসল HLS m3u8 দেয়
+ULTRA_API = "https://ultra-api-008f.onrender.com/api/faphouse"
 
 _STREAM_CACHE = {}
 _STREAM_TTL = 300
@@ -200,6 +203,11 @@ class FaphouseClient:
             "stream", "videourl", "video_url",
         ))
 
+    def _is_trailer(self, u):
+        if not u:
+            return False
+        return "trailer" in u.lower()
+
     def _find_m3u8_in_json(self, obj):
         if isinstance(obj, str):
             s = obj.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
@@ -233,6 +241,7 @@ class FaphouseClient:
         html_clean = html.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
         html_clean = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", html_clean)
 
+        # ১) আগে শুধু .m3u8 — ফুল HLS
         patterns = [
             r'https?://[^\s"\'<>]+?\.m3u8[^\s"\'<>]*',
             r'//[^\s"\'<>]+?\.m3u8[^\s"\'<>]*',
@@ -251,6 +260,7 @@ class FaphouseClient:
                 if u and ".m3u8" in u:
                     return u
 
+        # ২) JSON স্ক্রিপ্ট ব্লক
         for pattern in (
             r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>',
             r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>',
@@ -264,6 +274,7 @@ class FaphouseClient:
                 except Exception:
                     pass
 
+        # ৩) .mp4 / .mpd — তবে ট্রেইলার হলে বাদ
         for pat in (
             r'https?://[^\s"\'<>]+?\.mpd[^\s"\'<>]*',
             r'//[^\s"\'<>]+?\.mpd[^\s"\'<>]*',
@@ -274,8 +285,40 @@ class FaphouseClient:
                 u = m if isinstance(m, str) else m[0]
                 u = u.strip().split('"')[0].split("'")[0]
                 u = self._normalize_url(u)
-                if u:
+                if u and not self._is_trailer(u):
                     return u
+        return None
+
+    def _fetch_from_ultra_api(self, video_url):
+        """রেডিমেড রিজলভার API — লগইন সেশন দিয়ে আসল HLS m3u8 দেয়।"""
+        try:
+            params = {"url": video_url}
+            r = requests.get(
+                ULTRA_API,
+                params=params,
+                headers={"User-Agent": UA, "Accept": "application/json"},
+                timeout=25,
+            )
+            logger.info(f"Ultra API status: {r.status_code}")
+            if r.status_code != 200:
+                return None
+            data = r.json()
+            if not data.get("status"):
+                logger.warning(f"Ultra API error: {str(data)[:200]}")
+                return None
+            d = data.get("data") or {}
+            m3u8 = d.get("m3u8_link")
+            if m3u8:
+                logger.info("Ultra API returned m3u8_link")
+                return m3u8
+            quals = d.get("available_qualities") or []
+            if quals:
+                u = quals[0].get("url")
+                if u:
+                    logger.info("Ultra API returned quality URL")
+                    return u
+        except Exception as e:
+            logger.warning(f"Ultra API fetch failed: {e}")
         return None
 
     def _extract_slug(self, video_url):
@@ -314,25 +357,17 @@ class FaphouseClient:
                     f"m3u8={'.m3u8' in html}, "
                     f"mp4={'.mp4' in html}, "
                     f"mpd={'.mpd' in html}, "
-                    f"next={'__NEXT_DATA__' in html}, "
-                    f"ld={'ld+json' in html}"
+                    f"trailer={'trailer' in html.lower()}"
                 )
                 stream = self._extract_stream_from_html(html)
         except Exception as e:
             logger.warning(f"Video page fetch failed: {e}")
 
+        # HTML-এ না পেলে API
         if not stream:
-            try:
-                r2 = session.get(video_url, headers={**headers, "Accept": "application/json"}, timeout=8)
-                if r2.status_code == 200:
-                    try:
-                        data = r2.json()
-                        stream = self._find_m3u8_in_json(data)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+            stream = self._fetch_from_ultra_api(video_url)
 
+        # শেষ চেষ্টা: পেজের JSON API
         if not stream:
             slug = self._extract_slug(video_url)
             if slug:
@@ -342,11 +377,6 @@ class FaphouseClient:
                     f"/api/video/{slug}",
                     f"/api/videos/{vid}",
                     f"/api/video/{vid}",
-                    f"/api/v1/videos/{slug}",
-                    f"/api/v1/video/{slug}",
-                    f"/api/videos/{slug}/stream",
-                    f"/api/videos/{slug}/sources",
-                    f"/api/videos/{slug}/player",
                 ):
                     try:
                         pr = session.get(
