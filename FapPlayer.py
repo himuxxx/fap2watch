@@ -8,7 +8,8 @@ import random
 import logging
 import zlib
 import gzip
-from urllib.parse import urljoin, urlparse, quote, urlencode
+import threading
+from urllib.parse import urljoin, urlparse, quote
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -25,6 +26,10 @@ UA = (
 # রেডিমেড রিজলভার API — লগইন করা সেশন দিয়ে আসল HLS m3u8 দেয়
 ULTRA_API = "https://ultra-api-008f.onrender.com/api/faphouse"
 
+# ওয়ার্ম ইনস্ট্যান্সে কুকি ধরে রাখার ফাইল (Vercel /tmp)
+_COOKIE_FILE = "/tmp/fh_cookies.json"
+_LOGIN_LOCK = threading.Lock()
+
 _STREAM_CACHE = {}
 _STREAM_TTL = 300
 
@@ -36,6 +41,34 @@ class FaphouseClient:
         self.session_created = False
         self._last_login_attempt = 0
         self._login_retry_interval = 300
+
+    # ---------------- session / cookies ----------------
+    def _save_cookies(self):
+        try:
+            data = self.session.cookies.get_dict()
+            if data:
+                with open(_COOKIE_FILE, "w") as f:
+                    json.dump(data, f)
+                logger.info(f"Cookies saved ({len(data)})")
+        except Exception as e:
+            logger.warning(f"Cookie save failed: {e}")
+
+    def _load_cookies(self):
+        try:
+            with open(_COOKIE_FILE) as f:
+                data = json.load(f)
+            if data:
+                for k, v in data.items():
+                    self.session.cookies.set(k, v, domain=".faphouse2.com", path="/")
+                self.logged_in = True
+                self.session_created = True
+                logger.info(f"Reused saved cookies ({len(data)})")
+                return True
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            logger.warning(f"Cookie load failed: {e}")
+        return False
 
     def ensure_session(self):
         if not self.session:
@@ -49,12 +82,25 @@ class FaphouseClient:
                 "Connection": "keep-alive",
                 "Upgrade-Insecure-Requests": "1",
             })
+            self._load_cookies()
         if not self.logged_in:
             now = time.time()
             if now - self._last_login_attempt > self._login_retry_interval:
                 self._last_login_attempt = now
-                self.login()
+                with _LOGIN_LOCK:
+                    self.login()
         return self.session
+
+    def relogin(self):
+        with _LOGIN_LOCK:
+            try:
+                if self.session:
+                    self.session.cookies.clear()
+            except Exception:
+                pass
+            self.logged_in = False
+            self.session_created = False
+            return self.login()
 
     def login(self):
         if not EMAIL or not PASSWORD:
@@ -111,6 +157,7 @@ class FaphouseClient:
             self.logged_in = True
             self.session_created = True
             self._set_age_cookies()
+            self._save_cookies()
             logger.info("Login verified")
             return True
         except Exception as e:
@@ -146,6 +193,7 @@ class FaphouseClient:
                     return t
         return None
 
+    # ---------------- decode ----------------
     def _decode_response(self, response):
         try:
             enc = (response.headers.get("Content-Encoding") or "").lower()
@@ -180,6 +228,7 @@ class FaphouseClient:
             logger.error(f"Decode error: {e}")
             return response.text or ""
 
+    # ---------------- stream extraction ----------------
     def _normalize_url(self, u):
         if not u or not isinstance(u, str):
             return None
@@ -269,7 +318,7 @@ class FaphouseClient:
                 try:
                     data = json.loads(m.group(1))
                     u = self._find_m3u8_in_json(data)
-                    if u:
+                    if u and not self._is_trailer(u):
                         return u
                 except Exception:
                     pass
@@ -308,13 +357,13 @@ class FaphouseClient:
                 return None
             d = data.get("data") or {}
             m3u8 = d.get("m3u8_link")
-            if m3u8:
+            if m3u8 and not self._is_trailer(m3u8):
                 logger.info("Ultra API returned m3u8_link")
                 return m3u8
             quals = d.get("available_qualities") or []
-            if quals:
-                u = quals[0].get("url")
-                if u:
+            for q in quals:
+                u = q.get("url")
+                if u and not self._is_trailer(u):
                     logger.info("Ultra API returned quality URL")
                     return u
         except Exception as e:
@@ -363,7 +412,26 @@ class FaphouseClient:
         except Exception as e:
             logger.warning(f"Video page fetch failed: {e}")
 
-        # HTML-এ না পেলে API
+        # গেস্ট ভিউ / মৃত সেশন ধরা পড়লে একবার রিলগইন করে আবার চেষ্টা
+        if not stream:
+            logger.info("No stream in first fetch — relogin and retry")
+            self.relogin()
+            session = self.session
+            try:
+                r = session.get(video_url, headers=headers, timeout=12)
+                if r.status_code == 200:
+                    html = self._decode_response(r)
+                    logger.info(
+                        f"Retry HTML len={len(html)}, "
+                        f"m3u8={'.m3u8' in html}, "
+                        f"mp4={'.mp4' in html}, "
+                        f"trailer={'trailer' in html.lower()}"
+                    )
+                    stream = self._extract_stream_from_html(html)
+            except Exception as e:
+                logger.warning(f"Retry fetch failed: {e}")
+
+        # HTML-এ না পেলে ultra API
         if not stream:
             stream = self._fetch_from_ultra_api(video_url)
 
@@ -392,8 +460,9 @@ class FaphouseClient:
                         if pr.status_code == 200:
                             try:
                                 data = pr.json()
-                                stream = self._find_m3u8_in_json(data)
-                                if stream:
+                                s = self._find_m3u8_in_json(data)
+                                if s and not self._is_trailer(s):
+                                    stream = s
                                     break
                             except Exception:
                                 pass
@@ -411,6 +480,7 @@ class FaphouseClient:
 client = FaphouseClient()
 
 
+# ---------------- proxy helpers ----------------
 def _safe_url(url):
     try:
         p = urlparse(url)
@@ -475,6 +545,7 @@ def _is_locked_title(title):
     return bool(title) and "locked due to age restriction" in str(title).lower()
 
 
+# ---------------- listing scrape ----------------
 def _collect_items(obj, out, depth=0):
     if depth > 10 or len(out) >= 80:
         return
@@ -649,6 +720,7 @@ def _rewrite_m3u8(text, base_url):
     return "\n".join(out) + "\n"
 
 
+# ---------------- templates ----------------
 BASE_HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -1052,6 +1124,7 @@ def _slug_to_title(video_url):
     return slug.title() if slug else "Now playing"
 
 
+# ---------------- routes ----------------
 @app.route("/")
 def index():
     page = request.args.get("page", 1, type=int)
